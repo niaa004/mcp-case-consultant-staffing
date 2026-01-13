@@ -1,0 +1,16 @@
+services:
+  consultant_api:
+    build: ./consultant_api
+    ports:
+      - "8001:8000"
+
+  llm_tool_api:
+    build: ./llm_tool_api
+    env_file:
+      - .env
+    environment:
+      - CONSULTANT_API_BASE_URL=http://consultant_api:8000
+    depends_on:
+      - consultant_api
+    ports:
+      - "8002:8000"
