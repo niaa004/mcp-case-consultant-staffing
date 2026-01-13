@@ -1,9 +1,14 @@
 import os
+import logging
 from typing import List, Dict, Any, Optional
 
 import httpx
 from fastapi import FastAPI, Query, HTTPException
 from pydantic import BaseModel
+
+# Logging (simple, readable in Docker logs)
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("llm_tool_api")
 
 app = FastAPI(title="llm-verktøy-api")
 
@@ -19,6 +24,7 @@ class SummaryResponse(BaseModel):
 
 
 def availability_percent(load_percent: int) -> int:
+    # tilgjengelighet = 100 - belastning_prosent, clamp 0..100
     return max(0, min(100, 100 - load_percent))
 
 
@@ -26,7 +32,9 @@ async def llm_summary_via_openrouter(required_skill: str, min_avail: int, matche
     if not OPENROUTER_API_KEY:
         raise HTTPException(status_code=500, detail="OPENROUTER_API_KEY is not set (but USE_LLM_SUMMARY=true)")
 
-    people_lines = "\n".join([f"- {m['navn']}: {m['tilgjengelighet']}% tilgjengelighet" for m in matches])
+    people_lines = "\n".join(
+        [f"- {m['navn']}: {m['tilgjengelighet']}% tilgjengelighet" for m in matches]
+    )
 
     prompt = (
         "Du er en intern assistent for staffing.\n"
@@ -76,10 +84,19 @@ async def tilgjengelige_konsulenter_sammendrag(
 
     skill = required_skill_raw.strip().lower()
 
+    logger.info(
+        "Request: min_tilgjengelighet_prosent=%s, required_skill=%s, USE_LLM_SUMMARY=%s",
+        min_tilgjengelighet_prosent,
+        required_skill_raw,
+        USE_LLM_SUMMARY,
+    )
+
     # 1) Fetch from consultant_api
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            r = await client.get(f"{CONSULTANT_API_BASE_URL}/konsulenter")
+            url = f"{CONSULTANT_API_BASE_URL}/konsulenter"
+            logger.info("Fetching consultants from %s", url)
+            r = await client.get(url)
             r.raise_for_status()
             consultants: List[Dict[str, Any]] = r.json()
     except httpx.RequestError as e:
@@ -104,6 +121,8 @@ async def tilgjengelige_konsulenter_sammendrag(
         if avail >= min_tilgjengelighet_prosent and skill in ferdigheter:
             matches.append({"navn": c.get("navn", "Ukjent"), "tilgjengelighet": avail})
 
+    logger.info("Filtering result: %d matches", len(matches))
+
     # 3) If 0 matches
     if not matches:
         return SummaryResponse(
@@ -113,8 +132,10 @@ async def tilgjengelige_konsulenter_sammendrag(
             )
         )
 
+    # Sort by availability desc
     matches.sort(key=lambda x: x["tilgjengelighet"], reverse=True)
 
+    # Deterministic summary (default / fallback)
     deterministic_lines = [
         f"Fant {len(matches)} konsulenter med minst {min_tilgjengelighet_prosent}% tilgjengelighet "
         f"og ferdigheten '{required_skill_raw}'."
@@ -123,11 +144,15 @@ async def tilgjengelige_konsulenter_sammendrag(
         deterministic_lines.append(f"{m['navn']} har {m['tilgjengelighet']}% tilgjengelighet.")
     deterministic_summary = " ".join(deterministic_lines)
 
+    # Optional LLM summary with safe fallback
     if USE_LLM_SUMMARY:
+        logger.info("LLM enabled → calling OpenRouter (model=%s)", OPENROUTER_MODEL)
         try:
             llm_text = await llm_summary_via_openrouter(required_skill_raw, min_tilgjengelighet_prosent, matches)
+            logger.info("OpenRouter summary generated successfully")
             return SummaryResponse(sammendrag=llm_text)
-        except Exception:
+        except Exception as e:
+            logger.warning("OpenRouter failed (%s). Falling back to deterministic summary.", e)
             return SummaryResponse(sammendrag=deterministic_summary)
 
     return SummaryResponse(sammendrag=deterministic_summary)
